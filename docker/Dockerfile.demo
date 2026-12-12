@@ -1,0 +1,88 @@
+#### Headless demo image for the Astrobee Robot Software (ARS), which hosts AstroLoc
+#### (Soussan et al., "AstroLoc: An Efficient and Robust Localizer for a Free-flying Robot", ICRA 2022).
+####
+#### Same recipe as the upstream scripts/docker/astrobee_quick.Dockerfile (kept untouched), pinned to
+#### the official prebuilt images on GHCR (Ubuntu 20.04 / ROS Noetic / Gazebo 11):
+####   ghcr.io/nasa/astrobee:latest-base-ubuntu20.04  (external deps, ~4 GB)
+####   ghcr.io/nasa/astrobee:latest-ubuntu20.04       (compiled ARS of 2025-03, used as catkin build cache)
+#### The local checkout is copied in and incrementally rebuilt (catkin limited to 3 jobs), then the
+#### localization unit tests are compiled, and docker/demo/run_demo.bash is installed as default command.
+####
+#### Build (from the repository root, ~25-40 min on 3 cores):
+####   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/nasa__astrobee:demo .
+####
+#### Run the headless demo (CPU only; ~5 min). It
+####   1. runs the gtest/rostest suites of the AstroLoc graph-localization packages, and
+####   2. launches the full simulator headless (Gazebo server, no GUI, DDS off), undisturbed by GPU,
+####      commands two 'move' actions through the executive and compares the graph-localizer pose
+####      (/gnc/ekf) with simulator ground truth (/loc/truth/pose),
+#### and prints "[demo] RESULT: PASS|FAIL":
+####   docker run --rm --name osrr_astrobee --cpus=3 -e NVIDIA_VISIBLE_DEVICES=void \
+####     -e ROS_DOMAIN_ID=42 -e ROS_MASTER_URI=http://localhost:11742 osrr/nasa__astrobee:demo
+#### Options: -e DEMO_SKIP_TESTS=1, -e DEMO_SKIP_SIM=1, -e DEMO_TOL_POS=0.3 (m, final target error)
+####
+#### Interactive shell:
+####   docker run --rm -it --name osrr_astrobee_sh -e NVIDIA_VISIBLE_DEVICES=void osrr/nasa__astrobee:demo bash
+
+ARG REMOTE=ghcr.io/nasa
+ARG UBUNTU_VERSION=20.04
+
+FROM ${REMOTE}/astrobee:latest-ubuntu${UBUNTU_VERSION} AS build_cache
+FROM ${REMOTE}/astrobee:latest-base-ubuntu${UBUNTU_VERSION}
+
+ARG ROS_VERSION=noetic
+ARG JOBS=3
+
+# Xvfb for the Gazebo camera sensors (software GL). The ROS apt key baked into the base image expired
+# (EXPKEYSIG F42ED6FBAB17C654), so the ROS list is disabled for this Ubuntu-only install.
+RUN mv /etc/apt/sources.list.d/ros1-latest.list /tmp/ \
+    && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth \
+    && rm -rf /var/lib/apt/lists/* && mv /tmp/ros1-latest.list /etc/apt/sources.list.d/
+
+COPY --from=build_cache /src/astrobee/build /src/astrobee/build/
+COPY --from=build_cache /src/astrobee/devel /src/astrobee/devel/
+COPY --from=build_cache /src/astrobee/.catkin_tools /src/astrobee/.catkin_tools/
+
+# replication files (docker/) are excluded so that editing them does not invalidate the build
+COPY --exclude=docker . /src/astrobee/src/
+
+# reset file mtimes to their commit time so catkin/make only rebuild what changed since the cache
+RUN cd /src/astrobee/src/ \
+    && git config --global --add safe.directory /src/astrobee/src \
+    && for f in $(git ls-tree -r -t --full-name --name-only HEAD) ; do \
+         touch -m -d $(git log --pretty=format:%cI -1 HEAD -- "$f") "$f"; \
+       done
+
+RUN . /opt/ros/${ROS_VERSION}/setup.sh \
+    && cd /src/astrobee \
+    && catkin clean --setup-files -y \
+    && ./src/scripts/configure.sh -l -F -D -T \
+    && export CMAKE_PREFIX_PATH=$CMAKE_PREFIX_PATH:/src/astrobee/src/cmake \
+    && catkin build --no-status -j${JOBS} -p1 --make-args -j${JOBS}
+
+COPY ./astrobee/resources /opt/astrobee/share/astrobee/resources
+
+# compile the unit tests of the localization (AstroLoc) packages
+ARG TEST_PKGS="localization_common graph_factors factor_adders imu_integration graph_optimizer sliding_window_graph_optimizer optimization_common optimizers localization_measurements node_adders nodes vision_common ros_graph_localizer"
+RUN . /opt/ros/${ROS_VERSION}/setup.sh && cd /src/astrobee \
+    && catkin build --no-status -j${JOBS} -p1 ${TEST_PKGS} --make-args tests -j${JOBS} \
+    && echo "${TEST_PKGS}" > /opt/demo_test_pkgs.txt
+
+# The git submodule description/media (https://github.com/nasa/astrobee_media: ISS/granite/dock worlds,
+# meshes; catkin packages astrobee_iss, astrobee_freeflyer, ...) is empty in a plain clone. Fetch the
+# commit pinned by the superproject and build its packages (done after the main build so that the
+# long compile layer stays cached; `git clone --recursive` checkouts get the same result).
+ARG MEDIA_SHA=1cb0620121099cc848f5a3db480464188dc91ea3
+RUN cd /src/astrobee/src/description \
+    && if [ ! -f media/astrobee_iss/package.xml ]; then \
+         rm -rf media && mkdir media && cd media && git init -q \
+         && git remote add origin https://github.com/nasa/astrobee_media.git \
+         && git fetch -q --depth 1 origin ${MEDIA_SHA} && git checkout -q FETCH_HEAD && rm -rf .git ; \
+       fi \
+    && . /opt/ros/${ROS_VERSION}/setup.sh && cd /src/astrobee \
+    && catkin build --no-status -j${JOBS} -p1 astrobee_iss astrobee_granite astrobee_dock astrobee_freeflyer \
+       astrobee_handrail_8_5 astrobee_handrail_21_5 astrobee_handrail_30 astrobee_handrail_41_5
+
+COPY docker/demo /opt/demo
+RUN chmod +x /opt/demo/*.bash /opt/demo/*.py
+CMD ["/opt/demo/run_demo.bash"]
