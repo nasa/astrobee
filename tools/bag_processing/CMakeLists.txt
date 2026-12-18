@@ -43,4 +43,5 @@ catkin_python_setup()
 
 if (CATKIN_ENABLE_TESTING)
   catkin_add_nosetests(test/test_pixel_utils.py)
+  catkin_add_nosetests(test/test_csv_join.py)
 endif()

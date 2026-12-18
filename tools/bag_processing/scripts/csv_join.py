@@ -75,8 +75,7 @@ def read_csv(in_path):
 
     df.columns = df.columns.str.replace("field.", "")
     df.columns = df.columns.str.replace(".", "_")
-    # df["header_stamp"] = pd.to_datetime(df["header_stamp"], unit="ns")
-    df.reindex(df["header_stamp"])
+    df = df.set_index("header_stamp", drop=False).sort_index(kind="mergesort")
     df = df.drop(columns=["%time"])
     df.columns = [in_name + "__" + c for c in df.columns]
     return in_name, df
@@ -89,6 +88,9 @@ def csv_join(csv_a, csv_b, out_path, verbose=False):
 
     a_name, a = read_csv(csv_a)
     b_name, b = read_csv(csv_b)
+    b_stamp = b_name + "__header_stamp"
+    # Preserve nanosecond timestamps when the join introduces missing values.
+    b[b_stamp] = b[b_stamp].astype("Int64")
     out = pd.merge_asof(
         a,
         b,
@@ -97,6 +99,7 @@ def csv_join(csv_a, csv_b, out_path, verbose=False):
         direction="nearest",
         tolerance=int(1e9),  # ns
     )
+    out = out.dropna(subset=[b_stamp])
     out.insert(0, "%time", out[a_name + "__header_stamp"])
     out.to_csv(out_path, index=False)
     logging.info("wrote output to %s", out_path)
